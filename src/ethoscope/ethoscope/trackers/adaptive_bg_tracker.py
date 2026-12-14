@@ -726,9 +726,15 @@ class AdaptiveBGModel(BaseTracker):
             self._buff_fg, ((x, y), (int(w * 1.5), int(h * 1.5)), angle), 255, -1
         )
 
-        # todo center mass just on the ellipse area
-        cv2.bitwise_and(self._buff_fg_backup, self._buff_fg, self._buff_fg_backup)
-
-        y, x = ndimage.center_of_mass(self._buff_fg_backup)
+        # _buff_fg still contains all foreground, including distant components.
+        # Keep the background exclusion region independent of centroid weights.
+        self._buff_object.fill(0)
+        cv2.drawContours(self._buff_object, [hull], -1, 255, -1)
+        cv2.bitwise_and(self._buff_fg_backup, self._buff_object, self._buff_fg_backup)
+        moments = cv2.moments(self._buff_fg_backup)
+        if not moments["m00"]:
+            raise NoPositionError
+        x = moments["m10"] / moments["m00"]
+        y = moments["m01"] / moments["m00"]
 
         return (x, y), (w, h), angle
