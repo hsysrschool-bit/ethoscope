@@ -14,7 +14,6 @@ except Exception:
 import logging
 
 import numpy as np
-from scipy import ndimage
 
 from ethoscope.core.data_point import DataPoint
 from ethoscope.core.variables import (
@@ -50,16 +49,9 @@ class ObjectModel:
             dtype=np.float32,
             order="F",
         )
-        self._std_buff = np.zeros(
-            (self._history_length, len(self._features_header)),
-            dtype=np.float32,
-            order="F",
-        )
         self._ring_buff_idx = 0
         self._is_ready = False
-        self._roi_img_buff = None
-        self._mask_img_buff = None
-        self._img_buff_shape = np.array([0, 0])
+        self._mask_img_buff = np.empty((0, 0), dtype=np.uint8)
 
         self._last_updated_time = 0
         # If the model is not updated for this duration, it is reset. Patches #39
@@ -75,7 +67,8 @@ class ObjectModel:
 
     def update(self, img, contour, time):
         self._last_updated_time = time
-        self._ring_buff[self._ring_buff_idx] = self.compute_features(img, contour)
+        features = self.compute_features(img, contour)
+        self._ring_buff[self._ring_buff_idx] = features
 
         self._ring_buff_idx += 1
 
@@ -83,7 +76,7 @@ class ObjectModel:
             self._is_ready = True
             self._ring_buff_idx = 0
 
-        return self._ring_buff[self._ring_buff_idx]
+        return features
 
     def distance(self, features, time):
         if time - self._last_updated_time > self._max_unupdated_duration:
@@ -91,31 +84,18 @@ class ObjectModel:
             self.__init__(self._history_length)
             return 0
 
-        if not self._is_ready:
-            last_row = self._ring_buff_idx + 1
-        else:
-            last_row = self._history_length
-
-        means = np.mean(self._ring_buff[:last_row], 0)
-
-        np.subtract(self._ring_buff[:last_row], means, self._std_buff[:last_row])
-        np.abs(self._std_buff[:last_row], self._std_buff[:last_row])
-
-        stds = np.mean(self._std_buff[:last_row], 0)
-        if (stds == 0).any():
-            return 0
-
-        a = 1 / (stds * self._sqrt_2_pi)
-
-        b = np.exp(-((features - means) ** 2) / (2 * stds**2))
-
-        likelihoods = a * b
-
-        if np.any(likelihoods == 0):
-            return 0
-        # print features, means
-        logls = np.sum(np.log10(likelihoods)) / len(likelihoods)
-        return -1.0 * logls
+        n = self._history_length if self._is_ready else self._ring_buff_idx
+        if n < 8:
+            return 0.0
+        observed = self._ring_buff[:n]
+        means = observed.mean(axis=0)
+        # Floors for log area, short axis in pixels and intensity, respectively.
+        # Evaluate the NLL directly so underflow never rewards an outlier.
+        deviations = np.abs(observed - means).mean(axis=0)
+        scales = np.maximum(deviations, (0.2, 2.0, 12.0))
+        normalized = (features - means) / scales
+        return float(np.mean(np.log10(scales * self._sqrt_2_pi) +
+                             0.5 * normalized**2 / np.log(10.0)))
 
     def compute_features(self, img, contour):
         x, y, w, h = cv2.boundingRect(contour)
@@ -132,15 +112,9 @@ class ObjectModel:
             # Return default features when no valid region exists
             return np.array([0.0, 0.0, 0.0], dtype=np.float32)
 
-        if self._roi_img_buff is None or np.any(
-            self._roi_img_buff.shape < img.shape[0:2]
-        ):
-            # dynamically reallocate buffer if needed
-            self._img_buff_shape[1] = max(self._img_buff_shape[1], w)
-            self._img_buff_shape[0] = max(self._img_buff_shape[0], h)
-
-            self._roi_img_buff = np.zeros(self._img_buff_shape, np.uint8)
-            self._mask_img_buff = np.zeros_like(self._roi_img_buff)
+        rows, cols = self._mask_img_buff.shape
+        if h > rows or w > cols:
+            self._mask_img_buff = np.empty((max(rows, h), max(cols, w)), np.uint8)
 
         sub_mask = self._mask_img_buff[0:h, 0:w]
 
@@ -163,35 +137,8 @@ class ObjectModel:
             # Graceful fallback when cv2.mean fails
             mean_col = 0.0
 
-        (_, _), (width, height), angle = cv2.minAreaRect(contour)
-        width, height = max(width, height), min(width, height)
-        (height + 1) / (width + 1)
-        # todo speed should use time
-        #
-        # if len(self.positions) > 2:
-        #
-        #     pm, pmm = self._positions[-1],self._positions[-2]
-        #     xm, xmm = pm["x"], pmm["x"]
-        #     ym, ymm = pm["y"], pmm["y"]
-        #
-        #     instantaneous_speed = abs(xm + 1j*ym - xmm + 1j*ymm)
-        # else:
-        #     instantaneous_speed = 0
-        # if np.isnan(instantaneous_speed):
-        #     instantaneous_speed = 0
-
-        features = np.array(
-            [
-                log10(cv2.contourArea(contour) + 1.0),
-                height + 1,
-                # sqrt(ar),
-                # instantaneous_speed +1.0,
-                mean_col + 1,
-                # 1.0
-            ]
-        )
-
-        return features
+        height = min(cv2.minAreaRect(contour)[1])
+        return np.array([log10(cv2.contourArea(contour) + 1.0), height + 1, mean_col + 1])
 
 
 class BackgroundModel:
@@ -291,8 +238,6 @@ class AdaptiveBGModel(BaseTracker):
         "arguments": [],
     }
 
-    fg_model = ObjectModel()
-
     def __init__(self, roi, data=None):
         """
         Initializes an adaptive background model for tracking a single animal within a specified region of interest (ROI).
@@ -318,6 +263,8 @@ class AdaptiveBGModel(BaseTracker):
         object size expectations, smoothing mechanisms for mode detection, and initialization of both background and foreground models.
         """
         self._previous_shape = None
+        self.fg_model = ObjectModel(history_length=128)
+        self._last_target = None
 
         # Configure object size expectations from data parameter (retro-compatible)
         if data is not None and isinstance(data, dict):
@@ -347,7 +294,7 @@ class AdaptiveBGModel(BaseTracker):
         self.blur_rad = None
 
         self._bg_model = BackgroundModel()
-        self._max_m_log_lik = 5.5
+        self._body_kernel = None
         self._buff_grey = None
         self._buff_object = None
         self._buff_object_old = None
@@ -488,7 +435,7 @@ class AdaptiveBGModel(BaseTracker):
         Raises:
         - NoPositionError
             If the background model is not set, the proportion of foreground pixels is too high or zero,
-            no valid contours are found, or the detected change exceeds the maximum log-likelihood threshold.
+            or no usable contour is found.
         """
         if self._bg_model.bg_img is None:
             self._buff_fg = np.empty_like(grey)
@@ -501,10 +448,32 @@ class AdaptiveBGModel(BaseTracker):
 
         # Background subtraction to isolate foreground objects.
         cv2.subtract(grey, self._bg_model.bg_img.astype(np.uint8), dst=self._buff_fg)
-        cv2.threshold(self._buff_fg, 20, 255, cv2.THRESH_TOZERO, dst=self._buff_fg)
+        # A weak pixel can help maintain a local track, but should not create
+        # a new detection elsewhere. Strong components can move freely.
+        size = max(1.0, self._object_expected_size * max(grey.shape))
+        if self._last_target is not None and t - self._last_target[2] < 250:
+            px, py, _ = self._last_target
+            radius = int(round(1.5 * size))
+            window = np.s_[
+                max(0, int(py) - radius) : int(py) + radius + 1,
+                max(0, int(px) - radius) : int(px) + radius + 1,
+            ]
+            local = cv2.threshold(self._buff_fg[window], 12, 255, cv2.THRESH_TOZERO)[1]
+            cv2.threshold(self._buff_fg, 20, 255, cv2.THRESH_TOZERO, dst=self._buff_fg)
+            self._buff_fg[window] = local
+        else:
+            cv2.threshold(self._buff_fg, 20, 255, cv2.THRESH_TOZERO, dst=self._buff_fg)
+
+        # Remove thin tube highlights before finding connected components.
+        if self._max_area < 1.0 and cv2.countNonZero(self._buff_fg):
+            if self._body_kernel is None:
+                radius = max(1, int(round(size * 0.08)))
+                d = 2 * radius + 1
+                self._body_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
+            cv2.morphologyEx(self._buff_fg, cv2.MORPH_OPEN, self._body_kernel, dst=self._buff_fg)
 
         # Backup the foreground buffer for subsequent analysis.
-        self._buff_fg_backup = np.copy(self._buff_fg)
+        np.copyto(self._buff_fg_backup, self._buff_fg)
 
         # Calculate the proportion of foreground pixels.
         prop_fg_pix = np.count_nonzero(self._buff_fg) / (grey.size)
@@ -521,12 +490,7 @@ class AdaptiveBGModel(BaseTracker):
         ]
 
         # Process contours
-        hull, distance, is_ambiguous = self._process_contours(img, contours, t)
-
-        if distance > self._max_m_log_lik:
-            self._bg_model.increase_learning_rate()
-            raise NoPositionError
-
+        hull, is_ambiguous = self._process_contours(img, contours, t)
         self._previous_shape = np.copy(hull)
 
         # Ellipse fitting and adjustments
@@ -539,9 +503,7 @@ class AdaptiveBGModel(BaseTracker):
             raise NoPositionError
 
         # Update tracking models based on analysis
-        self._update_models(
-            img, grey, mask, hull, t, distance, prop_fg_pix, is_ambiguous
-        )
+        self._update_models(img, grey, mask, hull, t, is_ambiguous)
 
         # normalised position
         # this does not really need to be normalised because the image size does not change between frames
@@ -553,6 +515,7 @@ class AdaptiveBGModel(BaseTracker):
         # xy_dist = round(log10(abs(pos - self._old_pos) + 1) * 1000)  # Add 1 to avoid log(0)
 
         self._old_pos = pos
+        self._last_target = (x, y, t)
 
         # This can be use during offline tracking for debug purposes.
         # cv2.imshow(f"ROI_{self._roi.idx}", grey ); cv2.waitKey(1)
@@ -570,9 +533,7 @@ class AdaptiveBGModel(BaseTracker):
             )
         ]
 
-    def _update_models(
-        self, img, grey, mask, hull, t, distance, prop_fg_pix, is_ambiguous
-    ):
+    def _update_models(self, img, grey, mask, hull, t, is_ambiguous):
         """
         Updates the background and foreground models based on the analysis of the current frame.
         The background model's learning rate is adjusted according to the ambiguity of the detection,
@@ -592,13 +553,6 @@ class AdaptiveBGModel(BaseTracker):
             The contour points of the detected object, used for updating the foreground model.
         - t: int or float
             The current timestamp or frame index, used for temporal reference in model updates.
-        - distance: float
-            The measured distance or change metric between the current and previous detections.
-            This parameter is currently not used directly in this function but included for potential
-            extensions or conditional logic.
-        - prop_fg_pix: float
-            The proportion of foreground pixels in the detection. This parameter is not directly
-            used in this function but included for potential extensions or conditional logic.
         - is_ambiguous: bool
             A flag indicating whether the current detection situation is ambiguous, affecting
             how the background model's learning rate is adjusted.
@@ -620,78 +574,52 @@ class AdaptiveBGModel(BaseTracker):
         self.fg_model.update(img, hull, t)
 
     def _process_contours(self, img, contours, t):
-        """
-        Processes detected contours to identify the primary object for tracking, assesses the
-        ambiguity of the detection, and calculates the distance moved by the tracked object based
-        on foreground model predictions. This method updates the learning rate of the background model
-        based on detection outcomes and raises exceptions if no valid contours are found or the foreground
-        model is not ready for ambiguous situations.
-
-        Parameters:
-        - img: numpy.ndarray
-            The current frame in its original color space, used for feature computation by the foreground model.
-        - contours: list of numpy.ndarray
-            A list of contour arrays, where each contour is represented by an array of points.
-        - t: int or float
-            The current timestamp or frame index, used for temporal reference in distance calculations.
-
-        Returns:
-        - tuple: (hull, distance, is_ambiguous)
-            hull: numpy.ndarray
-                The contour of the identified primary object for tracking.
-            distance: float
-                The computed distance metric indicating the movement of the object, based on the
-                foreground model's analysis of the current and previous frames.
-            is_ambiguous: bool
-                A flag indicating whether the current frame's detections are ambiguous, based on
-                the number of significant contours identified.
-
-        Raises:
-        - NoPositionError
-            If no valid contours are found, if the foreground model is not ready in ambiguous situations,
-            or if the identified primary contour does not meet minimum criteria for tracking.
-        """
-
-        if not contours:
+        """Score plausible components with a soft, time-limited proximity prior."""
+        size = max(1.0, self._object_expected_size * max(img.shape[:2]))
+        viable = []
+        for contour in contours:
+            if len(contour) < 3:
+                continue
+            (x, y), sides, _ = cv2.minAreaRect(contour)
+            short, long = sorted(sides)
+            area = cv2.contourArea(contour)
+            if area <= 0:
+                continue
+            if self._max_area < 1:
+                # A tube reflection is often many times longer than it is wide.
+                edge = min(x, y, img.shape[1] - 1 - x, img.shape[0] - 1 - y)
+                if (short < max(1.0, 0.085 * size) or long > 8 * short or
+                        area < max(3.0, 0.02 * size**2) or
+                        (edge < 0.2 * size and short < 0.30 * size)):
+                    continue
+            cost = 0.0
+            if self._last_target is not None:
+                px, py, last = self._last_target
+                dt = max(0, t - last)
+                # A fast, distinct object can still win. No speed clipping.
+                proximity = abs(complex(x - px, y - py)) / (size * (1 + dt / 100))
+                cost = 2.5 * min(1.0, proximity / 3.0) / (1 + dt / 250)
+            viable.append((contour, cost, area))
+        if not viable:
             self._bg_model.increase_learning_rate()
             raise NoPositionError
+        if len(viable) == 1:
+            return viable[0][0], False
 
-        if len(contours) > 1:
-            if not self.fg_model.is_ready:
-                raise NoPositionError
+        def score(item):
+            contour, cost, area = item
+            feat = self.fg_model.compute_features(img, contour)
+            nll = self.fg_model.distance(feat, t)
+            return cost + min(nll, 4.0) + 0.65 * abs(log10(area / (0.28 * size**2)))
 
-            hulls = [h for h in contours if h.shape[0] >= 3]
-
-            if len(hulls) < 1:
-                raise NoPositionError
-
-            is_ambiguous = len(hulls) > 1
-
-            cluster_features = [self.fg_model.compute_features(img, h) for h in hulls]
-            all_distances = [self.fg_model.distance(cf, t) for cf in cluster_features]
-            good_clust = np.argmin(all_distances)
-
-            hull = hulls[good_clust]
-            distance = all_distances[good_clust]
-
-        else:
-            is_ambiguous = False
-
-            hull = contours[0]
-            if hull.shape[0] < 3:
-                self._bg_model.increase_learning_rate()
-                raise NoPositionError
-
-            features = self.fg_model.compute_features(img, hull)
-            distance = self.fg_model.distance(features, t)
-
-        return hull, distance, is_ambiguous
+        winner = min(viable, key=score)
+        return winner[0], True
 
     def _fit_and_adjust_ellipse(self, hull, grey):
         """
         Fits an ellipse to the given contour (hull) and adjusts its dimensions and orientation.
         Validates that the ellipse does not exceed the image dimensions. Draws the adjusted
-        ellipse on a foreground buffer and calculates its center of mass.
+        ellipse for background exclusion. Only the selected foreground contributes to the centroid.
 
         Parameters:
         - hull: numpy.ndarray
@@ -702,7 +630,7 @@ class AdaptiveBGModel(BaseTracker):
         Returns:
         - tuple: ((x, y), (w, h), angle)
             The center, dimensions, and orientation angle of the fitted and adjusted ellipse.
-            - (x, y): The center of mass of the area within the drawn ellipse.
+            - (x, y): The weighted center of the selected contour.
             - (w, h): The width and height of the ellipse.
             - angle: The orientation angle of the ellipse.
 
@@ -726,9 +654,15 @@ class AdaptiveBGModel(BaseTracker):
             self._buff_fg, ((x, y), (int(w * 1.5), int(h * 1.5)), angle), 255, -1
         )
 
-        # todo center mass just on the ellipse area
-        cv2.bitwise_and(self._buff_fg_backup, self._buff_fg, self._buff_fg_backup)
-
-        y, x = ndimage.center_of_mass(self._buff_fg_backup)
+        # _buff_fg still contains all foreground, including distant components.
+        # Keep the background exclusion region independent of centroid weights.
+        self._buff_object.fill(0)
+        cv2.drawContours(self._buff_object, [hull], -1, 255, -1)
+        cv2.bitwise_and(self._buff_fg_backup, self._buff_object, self._buff_fg_backup)
+        moments = cv2.moments(self._buff_fg_backup)
+        if not moments["m00"]:
+            raise NoPositionError
+        x = moments["m10"] / moments["m00"]
+        y = moments["m01"] / moments["m00"]
 
         return (x, y), (w, h), angle
